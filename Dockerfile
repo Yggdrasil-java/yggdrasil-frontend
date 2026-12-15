@@ -1,5 +1,5 @@
 # Stage 1: Build Angular 19 production bundle
-FROM node:22-alpine AS build
+FROM node:23-alpine AS build
 WORKDIR /frontend
 
 COPY package*.json ./
