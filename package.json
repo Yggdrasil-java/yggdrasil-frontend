@@ -1,6 +1,6 @@
 {
   "name": "yggdrasil-frontend",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "scripts": {
     "start": "ng serve --proxy-config proxy.conf.json",
