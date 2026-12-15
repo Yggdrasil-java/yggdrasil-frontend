@@ -1,9 +1,23 @@
-import { AfterViewInit, Component, ElementRef, HostListener, Input, OnChanges, ViewChild, signal } from '@angular/core';
+import {
+  AfterViewInit,
+  Component,
+  EventEmitter,
+  HostListener,
+  Input,
+  OnChanges,
+  OnDestroy,
+  Output,
+  SimpleChanges,
+  signal,
+} from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { EvaluationResult, RuleTrace } from '../../domain/evaluation.models';
 import { DecisionDefinition } from '../../domain/metadata.models';
-import { ModelRevision } from '../../domain/revision.models';
-import { ConditionTraceTreeComponent } from './condition-trace-tree.component';
+import { ModelRevision, RuleDefinition } from '../../domain/revision.models';
+import {
+  RuleNodeInspectorDrawerComponent,
+  RuleQuickEditEvent,
+} from './rule-node-inspector-drawer.component';
 import { TranslatePipe } from './translate.pipe';
 
 interface DisplayRuleNode {
@@ -18,12 +32,19 @@ interface DisplayRuleNode {
   latencyLabel: string;
   statusLabel: string;
   trace: RuleTrace | null;
+  definition: RuleDefinition | null;
+}
+
+interface ReplayFrame {
+  kind: 'ROOT' | 'PROFILING' | 'RULE' | 'FINAL_RULE' | 'DECISION';
+  index: number;
+  label: string;
 }
 
 @Component({
   selector: 'ygg-living-decision-tree',
   standalone: true,
-  imports: [CommonModule, ConditionTraceTreeComponent, TranslatePipe],
+  imports: [CommonModule, RuleNodeInspectorDrawerComponent, TranslatePipe],
   template: `
     <div class="tree-shell">
       <ng-container *ngTemplateOutlet="treeCanvasTpl; context: { inModal: false }" />
@@ -50,12 +71,17 @@ interface DisplayRuleNode {
             </span>
             @if (revision) {
               <span class="mono muted" style="font-size: 12px;">
-                {{ revision.key }} v{{ revision.version }} · {{ totalRuleCount() }} regra(s) · {{ fruits().length }} decisão(ões)
+                {{ revision.key }} v{{ revision.version }} · {{ totalRuleCount() }} regra(s)
+                @if (displayedFinalRules().length > 0) {
+                  · {{ displayedFinalRules().length }} final(is)
+                }
+                · {{ fruits().length }} decisão(ões)
               </span>
             }
           </div>
 
-          <div class="row" style="gap: 8px; flex-wrap: wrap;">
+          <div class="row" style="gap: 6px; flex-wrap: wrap;">
+            <!-- Filter Matched Only -->
             @if (result && matchedRuleCount() > 0 && totalRuleCount() > 1) {
               <button
                 type="button"
@@ -65,22 +91,22 @@ interface DisplayRuleNode {
                 title="Alternar entre todas as regras e apenas o caminho disparado"
               >
                 <span class="material-symbols-outlined" style="font-size: 15px;">filter_alt</span>
-                <span>{{ onlyMatched() ? 'Mostrando disparadas (' + matchedRuleCount() + ')' : 'Apenas disparadas (' + matchedRuleCount() + ')' }}</span>
+                <span>{{ onlyMatched() ? 'Disparadas (' + matchedRuleCount() + ')' : 'Só disparadas (' + matchedRuleCount() + ')' }}</span>
               </button>
             }
 
-            @if (inModal) {
-              <div class="zoom-group">
-                <button type="button" class="tree-tool-btn" (click)="adjustZoom(-0.15)" [disabled]="zoom() <= 0.6" title="Diminuir zoom">
-                  <span class="material-symbols-outlined" style="font-size: 15px;">remove</span>
-                </button>
-                <span class="mono zoom-label">{{ (zoom() * 100) | number:'1.0-0' }}%</span>
-                <button type="button" class="tree-tool-btn" (click)="adjustZoom(0.15)" [disabled]="zoom() >= 1.35" title="Aumentar zoom">
-                  <span class="material-symbols-outlined" style="font-size: 15px;">add</span>
-                </button>
-                <button type="button" class="tree-tool-btn" (click)="zoom.set(1)" title="Resetar zoom">100%</button>
-              </div>
-            }
+            <!-- Zoom Controls (Inline & Modal) -->
+            <div class="zoom-group">
+              <button type="button" class="tree-tool-btn" (click)="adjustZoom(-0.15)" [disabled]="zoom() <= 0.55" title="Diminuir zoom (ou Ctrl+Scroll)">
+                <span class="material-symbols-outlined" style="font-size: 15px;">remove</span>
+              </button>
+              <button type="button" class="tree-tool-btn mono" (click)="zoom.set(1)" title="Resetar zoom para 100%">
+                {{ (zoom() * 100) | number:'1.0-0' }}%
+              </button>
+              <button type="button" class="tree-tool-btn" (click)="adjustZoom(0.15)" [disabled]="zoom() >= 1.4" title="Aumentar zoom (ou Ctrl+Scroll)">
+                <span class="material-symbols-outlined" style="font-size: 15px;">add</span>
+              </button>
+            </div>
 
             <div class="live-path-pill">
               <span class="live-dot" [class.live-dot-idle]="!result"></span>
@@ -94,7 +120,7 @@ interface DisplayRuleNode {
                 (click)="openModal()"
                 title="Expandir fluxo em tela cheia"
               >
-                <span class="material-symbols-outlined" style="font-size: 16px;">open_in_full</span>
+                <span class="material-symbols-outlined" style="font-size: 15px;">open_in_full</span>
                 <span>Expandir</span>
               </button>
             } @else {
@@ -104,20 +130,78 @@ interface DisplayRuleNode {
                 (click)="closeModal()"
                 title="Fechar visualização expandida (Esc)"
               >
-                <span class="material-symbols-outlined" style="font-size: 16px;">close</span>
+                <span class="material-symbols-outlined" style="font-size: 15px;">close</span>
                 <span>Fechar</span>
               </button>
             }
           </div>
         </div>
 
-        <!-- Horizontal Scroll Helper Bar (when multiple rules overflow horizontally) -->
-        @if (displayedRules().length > 3) {
-          <div class="scroll-hint-bar">
+        <!-- Step-by-Step Animated Replay & Pan Helper Bar -->
+        <div class="replay-bar">
+          @if (result) {
+            <div class="row" style="gap: 6px; flex-wrap: wrap;">
+              <button
+                type="button"
+                class="tree-tool-btn"
+                [class.tree-tool-btn-active]="replayPlaying()"
+                (click)="toggleReplay(inModal)"
+                title="Reproduzir ou pausar o passo-a-passo da transação na árvore"
+              >
+                <span class="material-symbols-outlined" style="font-size: 15px;">
+                  {{ replayPlaying() ? 'pause' : 'play_arrow' }}
+                </span>
+                <span>{{ replayPlaying() ? 'Pausar' : (isReplayActive() ? 'Continuar' : 'Replay Passo-a-Passo') }}</span>
+              </button>
+
+              <button
+                type="button"
+                class="scroll-nav-btn"
+                [disabled]="!isReplayActive() || replayStep() <= 0"
+                (click)="stepReplay(inModal, -1)"
+                title="Passo anterior"
+              >
+                <span class="material-symbols-outlined" style="font-size: 16px;">skip_previous</span>
+              </button>
+              <button
+                type="button"
+                class="scroll-nav-btn"
+                [disabled]="isReplayActive() && replayStep() >= replayFrames().length - 1"
+                (click)="stepReplay(inModal, 1)"
+                title="Próximo passo"
+              >
+                <span class="material-symbols-outlined" style="font-size: 16px;">skip_next</span>
+              </button>
+
+              @if (isReplayActive()) {
+                <button type="button" class="tree-tool-btn" (click)="stopReplay(true)" title="Voltar à visualização completa">
+                  <span class="material-symbols-outlined" style="font-size: 14px;">restart_alt</span>
+                  <span>Tudo</span>
+                </button>
+              }
+
+              <button type="button" class="tree-tool-btn mono" (click)="cycleReplaySpeed()" title="Alterar velocidade do replay">
+                {{ replaySpeed() }}x
+              </button>
+
+              @if (currentReplayFrame(); as frame) {
+                <span class="replay-status-chip mono">
+                  Passo {{ replayStep() + 1 }}/{{ replayFrames().length }} · {{ frame.label }}
+                </span>
+              } @else {
+                <span class="muted" style="font-size: 11.5px;">
+                  Arraste o fundo para mover · Ctrl+Scroll para zoom · Clique em uma regra para inspecionar ou editar
+                </span>
+              }
+            </div>
+          } @else {
             <span class="muted" style="font-size: 11.5px;">
-              <span class="material-symbols-outlined" style="font-size: 14px; vertical-align: -2px;">swipe</span>
-              Deslize lateralmente para percorrer as {{ displayedRules().length }} regras em ordem de prioridade · Clique em uma regra para inspecionar as condições
+              <span class="material-symbols-outlined" style="font-size: 14px; vertical-align: -2px;">pan_tool</span>
+              Arraste o fundo para navegar · Clique em qualquer regra para inspecionar ou editar rápido
             </span>
+          }
+
+          @if (displayedRules().length > 3) {
             <div class="row" style="gap: 4px;">
               <button type="button" class="scroll-nav-btn" (click)="scrollStage(inModal, -320)" aria-label="Rolar para esquerda">
                 <span class="material-symbols-outlined" style="font-size: 16px;">chevron_left</span>
@@ -126,23 +210,29 @@ interface DisplayRuleNode {
                 <span class="material-symbols-outlined" style="font-size: 16px;">chevron_right</span>
               </button>
             </div>
-          </div>
-        }
+          }
+        </div>
 
-        <!-- Horizontally Scrollable Organic Flow Stage -->
+        <!-- Draggable & Zoomable Organic Flow Viewport -->
         <div
           class="flow-viewport"
           [class.flow-viewport-modal]="inModal"
-          #viewportEl
+          [class.is-panning]="panning()"
+          (mousedown)="onViewportMouseDown($event)"
+          (wheel)="onViewportWheel($event)"
         >
           <div
             class="flow-stage"
             [style.width.px]="stageWidth()"
-            [style.zoom]="inModal ? zoom() : 1"
+            [style.zoom]="zoom()"
           >
             <!-- LEVEL 1: ENTRADA (Root Event) -->
             <div class="stage-row">
-              <article class="flow-node node-root" [class.node-active]="!!result">
+              <article
+                class="flow-node node-root"
+                [class.node-active]="!!result && isStageReached('ROOT', 0)"
+                [class.node-replay-current]="isStageCurrent('ROOT', 0)"
+              >
                 <header class="node-head">
                   <div class="row" style="gap: 8px;">
                     <span class="node-kicker">ENTRADA · EVENTO</span>
@@ -182,13 +272,18 @@ interface DisplayRuleNode {
                 <path
                   [attr.d]="'M ' + stageCenterX() + ' 0 L ' + stageCenterX() + ' 44'"
                   class="wire"
-                  [class.wire-active]="!!result"
-                  [class.wire-flow]="!!result"
+                  [class.wire-active]="!!result && isStageReached('PROFILING', 0)"
+                  [class.wire-flow]="!!result && isStageReached('PROFILING', 0)"
                 />
               </svg>
 
               <div class="stage-row">
-                <article class="flow-node node-trunk" [class.node-active]="!!result">
+                <article
+                  class="flow-node node-trunk"
+                  [class.node-active]="!!result && isStageReached('PROFILING', 0)"
+                  [class.node-dim]="!!result && !isStageReached('PROFILING', 0)"
+                  [class.node-replay-current]="isStageCurrent('PROFILING', 0)"
+                >
                   <header class="node-head">
                     <div class="row" style="gap: 8px;">
                       <span class="node-kicker">PROFILING · RAM</span>
@@ -217,7 +312,7 @@ interface DisplayRuleNode {
               </div>
             }
 
-            <!-- SVG FAN-OUT WIRES: Entrada/Profiling -> Each Rule (Horizontal Row) -->
+            <!-- SVG FAN-OUT WIRES: Entrada/Profiling -> Each Standard Rule -->
             @if (displayedRules().length > 0) {
               <svg
                 class="flow-wires"
@@ -226,44 +321,45 @@ interface DisplayRuleNode {
                 [attr.viewBox]="'0 0 ' + stageWidth() + ' 56'"
                 aria-hidden="true"
               >
-                <!-- Draw inactive wires first so glowing active wires render cleanly on top -->
                 @for (rule of displayedRules(); track rule.id; let i = $index) {
-                  @if (!rule.matched) {
+                  @if (!isRuleWireActive(rule, i)) {
                     <path [attr.d]="fanOutPath(i)" class="wire" />
                   }
                 }
                 @for (rule of displayedRules(); track rule.id; let i = $index) {
-                  @if (rule.matched) {
+                  @if (isRuleWireActive(rule, i)) {
                     <path
                       [attr.d]="fanOutPath(i)"
                       class="wire wire-flow"
-                      [class.wire-active]="!rule.shadow"
+                      [class.wire-active]="!rule.shadow && !isStageCurrent('RULE', i)"
+                      [class.wire-replay-probe]="isStageCurrent('RULE', i) && !rule.matched"
                       [class.wire-warn]="rule.shadow"
                     />
                   }
                 }
               </svg>
 
-              <!-- LEVEL 3: REGRAS (Single Horizontal Tier, Priority Left-to-Right) -->
+              <!-- LEVEL 3: REGRAS PADRÃO (Single Horizontal Tier, Priority Left-to-Right) -->
               <div class="stage-row rules-row">
                 @for (rule of displayedRules(); track rule.id; let i = $index) {
                   <article
                     class="flow-node rule-node"
-                    [class.node-active]="rule.matched && !rule.shadow"
-                    [class.node-shadow]="rule.matched && rule.shadow"
-                    [class.node-dim]="!!result && !rule.matched"
-                    [class.node-selected]="selectedTrace()?.ruleId === rule.id"
-                    (click)="rule.trace && selectTrace(rule.trace)"
+                    [class.node-active]="rule.matched && !rule.shadow && isStageReached('RULE', i)"
+                    [class.node-shadow]="rule.matched && rule.shadow && isStageReached('RULE', i)"
+                    [class.node-dim]="!!result && (!rule.matched || !isStageReached('RULE', i))"
+                    [class.node-replay-current]="isStageCurrent('RULE', i)"
+                    [class.node-selected]="selectedRuleId() === rule.id && !selectedIsFinalRule()"
+                    (click)="selectRuleNode(rule, false)"
                   >
                     <header class="rule-head">
                       <span class="node-kicker">REGRA #{{ i + 1 }} · P{{ rule.priority }}</span>
                       <span
                         class="rule-verdict mono"
-                        [class.verdict-hit]="rule.matched && !rule.shadow"
-                        [class.verdict-shadow]="rule.matched && rule.shadow"
-                        [class.verdict-miss]="!rule.matched"
+                        [class.verdict-hit]="rule.matched && !rule.shadow && isStageReached('RULE', i)"
+                        [class.verdict-shadow]="rule.matched && rule.shadow && isStageReached('RULE', i)"
+                        [class.verdict-miss]="!rule.matched || !isStageReached('RULE', i)"
                       >
-                        {{ rule.statusLabel }}
+                        {{ isStageReached('RULE', i) ? rule.statusLabel : '···' }}
                       </span>
                     </header>
 
@@ -274,7 +370,7 @@ interface DisplayRuleNode {
                     </div>
 
                     <footer class="rule-foot mono">
-                      <span [class.text-hit]="rule.matched && !rule.shadow" class="rule-id-ellipsis" [title]="rule.id">
+                      <span [class.text-hit]="rule.matched && !rule.shadow && isStageReached('RULE', i)" class="rule-id-ellipsis" [title]="rule.id">
                         {{ rule.id }}
                       </span>
                       <span class="muted">{{ rule.latencyLabel }}</span>
@@ -299,53 +395,158 @@ interface DisplayRuleNode {
               </div>
             }
 
-            <!-- SVG CONVERGENCE WIRES: Rules -> Final Decisions -->
-            <svg
-              class="flow-wires"
-              [attr.width]="stageWidth()"
-              height="64"
-              [attr.viewBox]="'0 0 ' + stageWidth() + ' 64'"
-              aria-hidden="true"
-            >
-              <!-- Subtle guide curves from unmatched rules down to the decision bus -->
-              @for (rule of displayedRules(); track rule.id; let i = $index) {
-                @if (!rule.matched) {
-                  <path [attr.d]="ruleToDecisionPath(i, fallbackFruitIndex(i))" class="wire wire-subtle" />
-                }
-              }
-
-              <!-- When no rule matched on a live run, animate the fallback path directly to the winning decision -->
-              @if (result && matchedRuleCount() === 0 && winningFruitIndex() >= 0) {
-                <path
-                  [attr.d]="centerToDecisionPath(winningFruitIndex())"
-                  class="wire wire-flow"
-                  [ngClass]="decisionWireClass(result.decision)"
-                />
-              }
-
-              <!-- Glowing animated curves from every matched rule directly into the winning decision -->
-              @if (result && winningFruitIndex() >= 0) {
+            <!-- LEVEL 3.5 (Optional): FINAL RULES (Post-Scoring Overrides) -->
+            @if (displayedFinalRules().length > 0) {
+              <svg
+                class="flow-wires"
+                [attr.width]="stageWidth()"
+                height="56"
+                [attr.viewBox]="'0 0 ' + stageWidth() + ' 56'"
+                aria-hidden="true"
+              >
                 @for (rule of displayedRules(); track rule.id; let i = $index) {
-                  @if (rule.matched) {
+                  @if (!rule.matched) {
+                    <path [attr.d]="ruleToFinalRulePath(i, fallbackFinalRuleIndex(i))" class="wire wire-subtle" />
+                  }
+                }
+                @if (result && matchedRuleCount() === 0 && isAnyFinalRuleReached()) {
+                  @for (fr of displayedFinalRules(); track fr.id; let fIdx = $index) {
+                    @if (fr.matched && isStageReached('FINAL_RULE', fIdx)) {
+                      <path [attr.d]="centerToFinalRulePath(fIdx)" class="wire wire-warn wire-flow" />
+                    }
+                  }
+                }
+                @if (result) {
+                  @for (rule of displayedRules(); track rule.id; let i = $index) {
+                    @if (rule.matched && isStageReached('RULE', i)) {
+                      <path
+                        [attr.d]="ruleToFinalRulePath(i, activeFinalRuleTargetIndex(i))"
+                        class="wire wire-flow"
+                        [class.wire-active]="!rule.shadow"
+                        [class.wire-warn]="rule.shadow"
+                      />
+                    }
+                  }
+                }
+              </svg>
+
+              <div class="tier-caption mono">
+                REGRAS FINAIS · PÓS-SCORE @if (result) { (score acumulado: {{ result.score | number:'1.0-2' }}) }
+              </div>
+
+              <div class="stage-row rules-row">
+                @for (fr of displayedFinalRules(); track fr.id; let fIdx = $index) {
+                  <article
+                    class="flow-node rule-node final-rule-node"
+                    [class.node-active]="fr.matched && isStageReached('FINAL_RULE', fIdx)"
+                    [class.node-dim]="!!result && (!fr.matched || !isStageReached('FINAL_RULE', fIdx))"
+                    [class.node-replay-current]="isStageCurrent('FINAL_RULE', fIdx)"
+                    [class.node-selected]="selectedRuleId() === fr.id && selectedIsFinalRule()"
+                    (click)="selectRuleNode(fr, true)"
+                  >
+                    <header class="rule-head">
+                      <span class="node-kicker">FINAL #{{ fIdx + 1 }} · P{{ fr.priority }}</span>
+                      <span
+                        class="rule-verdict mono"
+                        [class.verdict-hit]="fr.matched && isStageReached('FINAL_RULE', fIdx)"
+                        [class.verdict-miss]="!fr.matched || !isStageReached('FINAL_RULE', fIdx)"
+                      >
+                        {{ isStageReached('FINAL_RULE', fIdx) ? fr.statusLabel : '···' }}
+                      </span>
+                    </header>
+
+                    <h4 class="rule-title" [title]="fr.name">{{ fr.name }}</h4>
+
+                    <div class="expr-box mono" [title]="fr.summary">
+                      {{ fr.summary }}
+                    </div>
+
+                    <footer class="rule-foot mono">
+                      <span [class.text-hit]="fr.matched && isStageReached('FINAL_RULE', fIdx)" class="rule-id-ellipsis" [title]="fr.id">
+                        {{ fr.id }}
+                      </span>
+                      <span class="muted">{{ fr.latencyLabel }}</span>
+                    </footer>
+                  </article>
+                }
+              </div>
+
+              <!-- Convergence: Final Rules -> Decisions -->
+              <svg
+                class="flow-wires"
+                [attr.width]="stageWidth()"
+                height="62"
+                [attr.viewBox]="'0 0 ' + stageWidth() + ' 62'"
+                aria-hidden="true"
+              >
+                @for (fr of displayedFinalRules(); track fr.id; let fIdx = $index) {
+                  @if (!fr.matched) {
+                    <path [attr.d]="finalRuleToDecisionPath(fIdx, fallbackFruitFromFinalRule(fIdx))" class="wire wire-subtle" />
+                  }
+                }
+                @if (result && winningFruitIndex() >= 0 && isStageReached('DECISION', 0)) {
+                  @if (matchedFinalRuleIndex() >= 0) {
                     <path
-                      [attr.d]="ruleToDecisionPath(i, winningFruitIndex())"
+                      [attr.d]="finalRuleToDecisionPath(matchedFinalRuleIndex(), winningFruitIndex())"
                       class="wire wire-flow"
-                      [ngClass]="rule.shadow ? 'wire-warn' : decisionWireClass(result.decision)"
+                      [ngClass]="decisionWireClass(result.decision)"
+                    />
+                  } @else {
+                    <path
+                      [attr.d]="centerToDecisionPath(winningFruitIndex())"
+                      class="wire wire-flow"
+                      [ngClass]="decisionWireClass(result.decision)"
                     />
                   }
                 }
-              }
-            </svg>
+              </svg>
+            } @else {
+              <!-- Direct Convergence: Standard Rules -> Final Decisions -->
+              <svg
+                class="flow-wires"
+                [attr.width]="stageWidth()"
+                height="64"
+                [attr.viewBox]="'0 0 ' + stageWidth() + ' 64'"
+                aria-hidden="true"
+              >
+                @for (rule of displayedRules(); track rule.id; let i = $index) {
+                  @if (!rule.matched) {
+                    <path [attr.d]="ruleToDecisionPath(i, fallbackFruitIndex(i))" class="wire wire-subtle" />
+                  }
+                }
+
+                @if (result && matchedRuleCount() === 0 && winningFruitIndex() >= 0 && isStageReached('DECISION', 0)) {
+                  <path
+                    [attr.d]="centerToDecisionPath(winningFruitIndex())"
+                    class="wire wire-flow"
+                    [ngClass]="decisionWireClass(result.decision)"
+                  />
+                }
+
+                @if (result && winningFruitIndex() >= 0 && isStageReached('DECISION', 0)) {
+                  @for (rule of displayedRules(); track rule.id; let i = $index) {
+                    @if (rule.matched) {
+                      <path
+                        [attr.d]="ruleToDecisionPath(i, winningFruitIndex())"
+                        class="wire wire-flow"
+                        [ngClass]="rule.shadow ? 'wire-warn' : decisionWireClass(result.decision)"
+                      />
+                    }
+                  }
+                }
+              </svg>
+            }
 
             <!-- LEVEL 4: DECISÕES FINAIS (Single Clean Horizontal Row) -->
             <div class="stage-row fruits-row">
               @for (fruit of fruits(); track fruit.code) {
                 <article
                   class="flow-node fruit-node"
-                  [class.fruit-hit-approve]="isFruitHit(fruit.code) && isApproveCode(fruit.code)"
-                  [class.fruit-hit-warn]="isFruitHit(fruit.code) && isWarnCode(fruit.code)"
-                  [class.fruit-hit-decline]="isFruitHit(fruit.code) && isDeclineCode(fruit.code)"
-                  [class.node-dim]="!isFruitHit(fruit.code)"
+                  [class.fruit-hit-approve]="isFruitHit(fruit.code) && isApproveCode(fruit.code) && isStageReached('DECISION', 0)"
+                  [class.fruit-hit-warn]="isFruitHit(fruit.code) && isWarnCode(fruit.code) && isStageReached('DECISION', 0)"
+                  [class.fruit-hit-decline]="isFruitHit(fruit.code) && isDeclineCode(fruit.code) && isStageReached('DECISION', 0)"
+                  [class.node-dim]="!isFruitHit(fruit.code) || !isStageReached('DECISION', 0)"
+                  [class.node-replay-current]="isFruitHit(fruit.code) && isStageCurrent('DECISION', 0)"
                 >
                   <div class="fruit-top">
                     <span class="material-symbols-outlined fruit-icon" [style.color]="fruitIconColor(fruit.code)" aria-hidden="true">
@@ -355,7 +556,7 @@ interface DisplayRuleNode {
                   </div>
                   <div class="fruit-label">{{ fruit.label }}</div>
                   <div class="fruit-meta mono">
-                    @if (isFruitHit(fruit.code) && result) {
+                    @if (isFruitHit(fruit.code) && result && isStageReached('DECISION', 0)) {
                       Score {{ result.score | number:'1.0-2' }} · Atingido
                     } @else {
                       severidade {{ fruit.severity }}
@@ -367,7 +568,7 @@ interface DisplayRuleNode {
           </div>
         </div>
 
-        <!-- Bottom Verdict Strip (Matches Home Interactive Flow Footer) -->
+        <!-- Bottom Verdict Strip -->
         @if (result) {
           <div class="verdict-footer">
             <span class="verdict-pill mono" [ngClass]="verdictPillClass(result.decision)">
@@ -379,25 +580,22 @@ interface DisplayRuleNode {
           </div>
         }
 
-        <!-- Clicked Rule Condition Inspector -->
-        @if (selectedTrace(); as trace) {
-          <div class="inspector-drawer">
-            <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
-              <div class="row" style="gap: 8px; flex-wrap: wrap;">
-                <span class="badge badge-info">Detalhes da Regra</span>
-                <strong>{{ trace.ruleName }}</strong>
-                <span class="mono muted">({{ trace.ruleId }})</span>
-              </div>
-              <button class="btn btn-xs" type="button" (click)="selectedTrace.set(null)">Fechar</button>
-            </div>
-            @if (trace.conditionTrace) {
-              <ygg-condition-trace-tree [trace]="trace.conditionTrace" />
-            } @else {
-              <div class="muted" style="font-size: 12.5px;">
-                {{ trace.skipped ? 'Regra pulada (fora da vigência ou desativada).' : 'Sem árvore de condição detalhada (use TraceLevel.FULL).' }}
-              </div>
-            }
-          </div>
+        <!-- Clicked Rule Trace & Quick-Edit Drawer -->
+        @if (selectedRuleId(); as selId) {
+          <ygg-rule-node-inspector-drawer
+            [ruleId]="selId"
+            [rule]="selectedRuleDefinition()"
+            [trace]="selectedRuleTrace()"
+            [revision]="revision"
+            [isFinalRule]="selectedIsFinalRule()"
+            [simulatorMode]="simulatorMode"
+            [operators]="operators"
+            [busy]="busy"
+            (close)="clearSelection()"
+            (testWhatIf)="ruleTestWhatIf.emit($event)"
+            (saveToChallenger)="ruleSaveToChallenger.emit($event)"
+            (cloneAsChallenger)="ruleCloneAsChallenger.emit($event)"
+          />
         }
       </div>
     </ng-template>
@@ -406,16 +604,16 @@ interface DisplayRuleNode {
     .tree-canvas {
       border-radius: var(--radius-lg);
       border: 1px solid var(--border-subtle);
-      padding: 18px 20px;
+      padding: 16px 18px;
       background-color: var(--bg-canvas);
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 10px;
     }
     .tree-canvas-modal {
       height: 100%;
       max-height: 92vh;
-      overflow: hidden;
+      overflow-y: auto;
       border-color: var(--border-strong);
       box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
     }
@@ -432,7 +630,7 @@ interface DisplayRuleNode {
       animation: yggFadeIn 140ms ease-out;
     }
     .tree-modal-dialog {
-      width: min(96vw, 1540px);
+      width: min(96vw, 1560px);
       max-height: 92vh;
       display: flex;
       flex-direction: column;
@@ -458,7 +656,7 @@ interface DisplayRuleNode {
       border: 1px solid var(--border-subtle);
       background: var(--bg-surface);
       color: var(--text-secondary);
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 600;
       cursor: pointer;
       transition: all 120ms ease-out;
@@ -468,7 +666,7 @@ interface DisplayRuleNode {
       color: var(--text-primary);
     }
     .tree-tool-btn:disabled {
-      opacity: 0.45;
+      opacity: 0.42;
       cursor: not-allowed;
     }
     .tree-tool-btn-active {
@@ -483,13 +681,7 @@ interface DisplayRuleNode {
     .zoom-group {
       display: inline-flex;
       align-items: center;
-      gap: 4px;
-    }
-    .zoom-label {
-      font-size: 11.5px;
-      min-width: 40px;
-      text-align: center;
-      color: var(--text-secondary);
+      gap: 3px;
     }
     .live-path-pill {
       display: inline-flex;
@@ -514,15 +706,25 @@ interface DisplayRuleNode {
       box-shadow: none;
     }
 
-    .scroll-hint-bar {
+    .replay-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
+      flex-wrap: wrap;
       padding: 6px 10px;
       border-radius: var(--radius-sm);
       background: var(--bg-surface-low);
       border: 1px solid var(--border-subtle);
+    }
+    .replay-status-chip {
+      padding: 3px 9px;
+      border-radius: 9999px;
+      font-size: 11px;
+      font-weight: 700;
+      background: var(--bg-surface);
+      border: 1px solid var(--accent);
+      color: var(--accent);
     }
     .scroll-nav-btn {
       display: inline-flex;
@@ -536,21 +738,29 @@ interface DisplayRuleNode {
       color: var(--text-primary);
       cursor: pointer;
     }
-    .scroll-nav-btn:hover {
+    .scroll-nav-btn:hover:not(:disabled) {
       border-color: var(--accent);
+    }
+    .scroll-nav-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
     }
 
     .flow-viewport {
       width: 100%;
       overflow-x: auto;
       overflow-y: visible;
-      padding: 6px 4px 10px;
-      scroll-behavior: smooth;
+      padding: 8px 6px 12px;
+      cursor: grab;
+      user-select: none;
+    }
+    .flow-viewport.is-panning {
+      cursor: grabbing;
     }
     .flow-viewport-modal {
       flex: 1 1 auto;
       overflow: auto;
-      padding: 14px 8px 18px;
+      padding: 14px 10px 18px;
     }
     .flow-stage {
       margin: 0 auto;
@@ -564,14 +774,23 @@ interface DisplayRuleNode {
       justify-content: center;
       align-items: stretch;
     }
-    .rules-row {
-      gap: 16px;
-    }
+    .rules-row,
     .fruits-row {
       gap: 16px;
     }
+    .tier-caption {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: var(--text-secondary);
+      margin-bottom: 6px;
+      padding: 2px 10px;
+      border-radius: 9999px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+    }
 
-    /* Animated SVG Bezier Wires (matching Home Interactive Flow) */
+    /* Animated SVG Bezier Wires */
     .flow-wires {
       display: block;
       overflow: visible;
@@ -583,11 +802,11 @@ interface DisplayRuleNode {
       stroke-width: 1.75;
       stroke-dasharray: 5 5;
       stroke-linecap: round;
-      opacity: 0.55;
+      opacity: 0.5;
       transition: stroke 180ms ease, opacity 180ms ease;
     }
     .wire-subtle {
-      opacity: 0.28;
+      opacity: 0.25;
     }
     .wire-active {
       stroke: var(--success);
@@ -595,6 +814,12 @@ interface DisplayRuleNode {
       stroke-dasharray: 10 5;
       opacity: 1;
       filter: drop-shadow(0 0 4px rgba(16, 185, 129, 0.35));
+    }
+    .wire-replay-probe {
+      stroke: #38bdf8;
+      stroke-width: 2.5;
+      stroke-dasharray: 8 5;
+      opacity: 1;
     }
     .wire-warn {
       stroke: var(--warning);
@@ -641,8 +866,13 @@ interface DisplayRuleNode {
     .node-dim {
       background: var(--bg-surface-low);
       border-color: var(--border-subtle);
-      opacity: 0.62;
+      opacity: 0.56;
       box-shadow: none;
+    }
+    .node-replay-current {
+      opacity: 1 !important;
+      transform: translateY(-2px) scale(1.015);
+      box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.38), 0 10px 24px rgba(0, 0, 0, 0.25) !important;
     }
     .rule-node {
       flex: 0 0 228px;
@@ -652,14 +882,20 @@ interface DisplayRuleNode {
       gap: 7px;
       cursor: pointer;
     }
+    .final-rule-node {
+      border-style: dashed;
+    }
+    .final-rule-node.node-active {
+      border-style: solid;
+    }
     .rule-node:hover {
       opacity: 1;
       border-color: var(--accent);
       transform: translateY(-2px);
     }
     .node-selected {
-      opacity: 1;
-      box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.24);
+      opacity: 1 !important;
+      box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.28);
     }
 
     .node-head {
@@ -712,15 +948,9 @@ interface DisplayRuleNode {
       font-weight: 700;
       letter-spacing: 0.04em;
     }
-    .verdict-hit {
-      color: var(--success);
-    }
-    .verdict-shadow {
-      color: var(--warning);
-    }
-    .verdict-miss {
-      color: var(--text-secondary);
-    }
+    .verdict-hit { color: var(--success); }
+    .verdict-shadow { color: var(--warning); }
+    .verdict-miss { color: var(--text-secondary); }
     .rule-title {
       margin: 0;
       font-size: 13px;
@@ -768,7 +998,7 @@ interface DisplayRuleNode {
       font-weight: 600;
     }
 
-    /* Final Decision Nodes (matching Home Interactive Flow Fruits) */
+    /* Final Decision Nodes */
     .fruit-node {
       flex: 0 0 184px;
       width: 184px;
@@ -784,9 +1014,7 @@ interface DisplayRuleNode {
       align-items: center;
       gap: 6px;
     }
-    .fruit-icon {
-      font-size: 17px;
-    }
+    .fruit-icon { font-size: 17px; }
     .fruit-code {
       font-size: 13px;
       font-weight: 700;
@@ -809,9 +1037,7 @@ interface DisplayRuleNode {
       box-shadow: 0 0 16px rgba(16, 185, 129, 0.16);
     }
     .fruit-hit-approve .fruit-code,
-    .fruit-hit-approve .fruit-meta {
-      color: var(--on-success-bg);
-    }
+    .fruit-hit-approve .fruit-meta { color: var(--on-success-bg); }
     .fruit-hit-warn {
       border: 2px solid var(--warning);
       background: var(--warning-bg);
@@ -819,9 +1045,7 @@ interface DisplayRuleNode {
       box-shadow: 0 0 16px rgba(245, 158, 11, 0.16);
     }
     .fruit-hit-warn .fruit-code,
-    .fruit-hit-warn .fruit-meta {
-      color: var(--on-warning-bg);
-    }
+    .fruit-hit-warn .fruit-meta { color: var(--on-warning-bg); }
     .fruit-hit-decline {
       border: 2px solid var(--danger);
       background: var(--danger-bg);
@@ -829,9 +1053,7 @@ interface DisplayRuleNode {
       box-shadow: 0 0 18px rgba(239, 68, 68, 0.2);
     }
     .fruit-hit-decline .fruit-code,
-    .fruit-hit-decline .fruit-meta {
-      color: var(--on-danger-bg);
-    }
+    .fruit-hit-decline .fruit-meta { color: var(--on-danger-bg); }
 
     .verdict-footer {
       display: flex;
@@ -870,18 +1092,9 @@ interface DisplayRuleNode {
       font-size: 11.5px;
       letter-spacing: 0.04em;
     }
-
-    .inspector-drawer {
-      margin-top: 4px;
-      padding: 14px 16px;
-      border-radius: var(--radius);
-      background: var(--bg-surface);
-      border: 1px solid var(--border-subtle);
-      box-shadow: var(--shadow-card);
-    }
   `],
 })
-export class LivingDecisionTreeComponent implements AfterViewInit, OnChanges {
+export class LivingDecisionTreeComponent implements AfterViewInit, OnChanges, OnDestroy {
   private static readonly RULE_WIDTH = 228;
   private static readonly RULE_GAP = 16;
   private static readonly FRUIT_WIDTH = 184;
@@ -891,30 +1104,97 @@ export class LivingDecisionTreeComponent implements AfterViewInit, OnChanges {
   @Input() revision: ModelRevision | null = null;
   @Input() result: EvaluationResult | null = null;
   @Input() inputFacts: Record<string, unknown> | null = null;
+  @Input() simulatorMode: 'INLINE' | 'PLAYGROUND' | 'LIVE' = 'PLAYGROUND';
+  @Input() operators: string[] = [];
+  @Input() busy = false;
 
-  @ViewChild('viewportEl') viewportEl?: ElementRef<HTMLDivElement>;
+  @Output() readonly ruleTestWhatIf = new EventEmitter<RuleQuickEditEvent>();
+  @Output() readonly ruleSaveToChallenger = new EventEmitter<RuleQuickEditEvent>();
+  @Output() readonly ruleCloneAsChallenger = new EventEmitter<RuleQuickEditEvent>();
 
-  readonly selectedTrace = signal<RuleTrace | null>(null);
+  readonly selectedRuleId = signal<string | null>(null);
+  readonly selectedIsFinalRule = signal(false);
   readonly expandedModal = signal(false);
   readonly onlyMatched = signal(false);
   readonly zoom = signal(1);
 
-  @HostListener('document:keydown.escape')
-  onEscapeKey(): void {
-    if (this.expandedModal()) {
-      this.closeModal();
-    }
-  }
+  // Replay State (-1 = full path view, >= 0 = active step index)
+  readonly replayStep = signal(-1);
+  readonly replayPlaying = signal(false);
+  readonly replaySpeed = signal<0.5 | 1 | 2>(1);
+  private replayTimer: ReturnType<typeof setInterval> | null = null;
+
+  // Drag-to-Pan State
+  readonly panning = signal(false);
+  private activePanViewport: HTMLElement | null = null;
+  private panStartX = 0;
+  private panStartY = 0;
+  private panOriginLeft = 0;
+  private panOriginTop = 0;
 
   ngAfterViewInit(): void {
     this.scheduleCenterViewport(false);
   }
 
-  ngOnChanges(): void {
-    this.scheduleCenterViewport(false);
-    if (this.expandedModal()) {
-      this.scheduleCenterViewport(true);
+  ngOnChanges(changes: SimpleChanges): void {
+    if (changes['result']) {
+      this.stopReplay(true);
+      this.scheduleCenterViewport(false);
+      if (this.expandedModal()) {
+        this.scheduleCenterViewport(true);
+      }
     }
+  }
+
+  ngOnDestroy(): void {
+    this.clearReplayTimer();
+  }
+
+  @HostListener('document:keydown.escape')
+  onEscapeKey(): void {
+    if (this.expandedModal()) {
+      this.closeModal();
+    } else if (this.selectedRuleId()) {
+      this.clearSelection();
+    }
+  }
+
+  @HostListener('document:mousemove', ['$event'])
+  onDocumentMouseMove(event: MouseEvent): void {
+    if (!this.panning() || !this.activePanViewport) return;
+    const dx = event.clientX - this.panStartX;
+    const dy = event.clientY - this.panStartY;
+    this.activePanViewport.scrollLeft = this.panOriginLeft - dx;
+    this.activePanViewport.scrollTop = this.panOriginTop - dy;
+  }
+
+  @HostListener('document:mouseup')
+  onDocumentMouseUp(): void {
+    if (this.panning()) {
+      this.panning.set(false);
+      this.activePanViewport = null;
+    }
+  }
+
+  onViewportMouseDown(event: MouseEvent): void {
+    if (event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (target && target.closest('button, input, select, textarea, .rule-node, .inspector-drawer')) {
+      return;
+    }
+    const viewport = event.currentTarget as HTMLElement;
+    this.activePanViewport = viewport;
+    this.panStartX = event.clientX;
+    this.panStartY = event.clientY;
+    this.panOriginLeft = viewport.scrollLeft;
+    this.panOriginTop = viewport.scrollTop;
+    this.panning.set(true);
+  }
+
+  onViewportWheel(event: WheelEvent): void {
+    if (!event.ctrlKey && !event.metaKey) return;
+    event.preventDefault();
+    this.adjustZoom(event.deltaY < 0 ? 0.1 : -0.1);
   }
 
   openModal(): void {
@@ -929,57 +1209,223 @@ export class LivingDecisionTreeComponent implements AfterViewInit, OnChanges {
 
   toggleOnlyMatched(): void {
     this.onlyMatched.update((current) => !current);
+    this.stopReplay(true);
     this.scheduleCenterViewport(this.expandedModal());
   }
 
-  private scheduleCenterViewport(inModal: boolean): void {
-    setTimeout(() => {
-      const selector = inModal ? '.flow-viewport-modal' : '.tree-shell .flow-viewport';
-      const viewport = document.querySelector<HTMLElement>(selector);
-      if (!viewport) return;
-
-      const rules = this.displayedRules();
-      const firstMatchedIdx = rules.findIndex((r) => r.matched);
-      const targetCenter =
-        firstMatchedIdx >= 0 ? this.ruleCenterX(firstMatchedIdx) : this.stageCenterX();
-      const scale = inModal ? this.zoom() : 1;
-      const desiredLeft = Math.max(0, targetCenter * scale - viewport.clientWidth / 2);
-      viewport.scrollTo({ left: desiredLeft, behavior: 'smooth' });
-    }, 30);
-  }
-
   adjustZoom(delta: number): void {
-    const next = Math.min(1.35, Math.max(0.6, Math.round((this.zoom() + delta) * 100) / 100));
+    const next = Math.min(1.4, Math.max(0.55, Math.round((this.zoom() + delta) * 100) / 100));
     this.zoom.set(next);
   }
 
   scrollStage(inModal: boolean, deltaX: number): void {
-    const selector = inModal ? '.flow-viewport-modal' : '.tree-shell .flow-viewport';
-    const el = document.querySelector<HTMLElement>(selector);
+    const el = this.findViewport(inModal);
     if (el) {
       el.scrollBy({ left: deltaX, behavior: 'smooth' });
     }
   }
 
-  selectTrace(trace: RuleTrace): void {
-    this.selectedTrace.set(this.selectedTrace()?.ruleId === trace.ruleId ? null : trace);
+  // --- Selection & Inspector ---
+
+  selectRuleNode(node: DisplayRuleNode, isFinalRule: boolean): void {
+    if (this.selectedRuleId() === node.id && this.selectedIsFinalRule() === isFinalRule) {
+      this.clearSelection();
+      return;
+    }
+    this.selectedRuleId.set(node.id);
+    this.selectedIsFinalRule.set(isFinalRule);
   }
+
+  clearSelection(): void {
+    this.selectedRuleId.set(null);
+    this.selectedIsFinalRule.set(false);
+  }
+
+  selectedRuleTrace(): RuleTrace | null {
+    const id = this.selectedRuleId();
+    if (!id || !this.result) return null;
+    const list = this.selectedIsFinalRule() ? this.result.finalRuleTraces : this.result.ruleTraces;
+    return (list ?? []).find((t) => t.ruleId === id) ?? null;
+  }
+
+  selectedRuleDefinition(): RuleDefinition | null {
+    const id = this.selectedRuleId();
+    if (!id || this.selectedIsFinalRule() || !this.revision) return null;
+    return this.revision.rules.find((r) => r.id === id) ?? null;
+  }
+
+  // --- Step-by-Step Animated Replay ---
+
+  replayFrames(): ReplayFrame[] {
+    if (!this.result) return [];
+    const frames: ReplayFrame[] = [{ kind: 'ROOT', index: 0, label: 'Entrada · Evento' }];
+    if (this.hasProfilingLevel()) {
+      frames.push({ kind: 'PROFILING', index: 0, label: 'Profiling em RAM' });
+    }
+    const rules = this.displayedRules();
+    for (let i = 0; i < rules.length; i++) {
+      frames.push({
+        kind: 'RULE',
+        index: i,
+        label: `Regra #${i + 1} (${rules[i].id}) → ${rules[i].statusLabel}`,
+      });
+    }
+    const finals = this.displayedFinalRules();
+    for (let i = 0; i < finals.length; i++) {
+      frames.push({
+        kind: 'FINAL_RULE',
+        index: i,
+        label: `Final #${i + 1} (${finals[i].id}) → ${finals[i].statusLabel}`,
+      });
+    }
+    frames.push({
+      kind: 'DECISION',
+      index: 0,
+      label: `Decisão · ${this.result.decision ?? 'PADRÃO'}`,
+    });
+    return frames;
+  }
+
+  isReplayActive(): boolean {
+    return this.replayStep() >= 0;
+  }
+
+  currentReplayFrame(): ReplayFrame | null {
+    const idx = this.replayStep();
+    const frames = this.replayFrames();
+    return idx >= 0 && idx < frames.length ? frames[idx] : null;
+  }
+
+  toggleReplay(inModal: boolean): void {
+    if (!this.result) return;
+    if (this.replayPlaying()) {
+      this.pauseReplay();
+      return;
+    }
+    const frames = this.replayFrames();
+    if (frames.length === 0) return;
+
+    if (this.replayStep() < 0 || this.replayStep() >= frames.length - 1) {
+      this.replayStep.set(0);
+      this.scrollToReplayFrame(inModal, frames[0]);
+    }
+    this.replayPlaying.set(true);
+    this.startReplayInterval(inModal);
+  }
+
+  stepReplay(inModal: boolean, delta: number): void {
+    const frames = this.replayFrames();
+    if (frames.length === 0) return;
+    this.pauseReplay();
+    const current = this.replayStep();
+    const next = current < 0 ? 0 : Math.min(frames.length - 1, Math.max(0, current + delta));
+    this.replayStep.set(next);
+    this.scrollToReplayFrame(inModal, frames[next]);
+  }
+
+  cycleReplaySpeed(): void {
+    const current = this.replaySpeed();
+    const next: 0.5 | 1 | 2 = current === 1 ? 2 : current === 2 ? 0.5 : 1;
+    this.replaySpeed.set(next);
+    if (this.replayPlaying()) {
+      this.startReplayInterval(this.expandedModal());
+    }
+  }
+
+  pauseReplay(): void {
+    this.replayPlaying.set(false);
+    this.clearReplayTimer();
+  }
+
+  stopReplay(resetToFull: boolean): void {
+    this.replayPlaying.set(false);
+    this.clearReplayTimer();
+    if (resetToFull) {
+      this.replayStep.set(-1);
+    }
+  }
+
+  isStageReached(kind: ReplayFrame['kind'], index: number): boolean {
+    if (!this.isReplayActive()) return true;
+    const frameIndex = this.replayFrames().findIndex((f) => f.kind === kind && f.index === index);
+    if (frameIndex < 0) return true;
+    return this.replayStep() >= frameIndex;
+  }
+
+  isStageCurrent(kind: ReplayFrame['kind'], index: number): boolean {
+    const current = this.currentReplayFrame();
+    return Boolean(current && current.kind === kind && current.index === index);
+  }
+
+  isRuleWireActive(rule: DisplayRuleNode, index: number): boolean {
+    if (!this.result) return false;
+    if (this.isStageCurrent('RULE', index)) return true;
+    return rule.matched && this.isStageReached('RULE', index);
+  }
+
+  isAnyFinalRuleReached(): boolean {
+    if (!this.isReplayActive()) return true;
+    return this.displayedFinalRules().some((_, idx) => this.isStageReached('FINAL_RULE', idx));
+  }
+
+  private startReplayInterval(inModal: boolean): void {
+    this.clearReplayTimer();
+    const delayMs = Math.round(780 / this.replaySpeed());
+    this.replayTimer = setInterval(() => {
+      const frames = this.replayFrames();
+      const next = this.replayStep() + 1;
+      if (next >= frames.length) {
+        this.pauseReplay();
+        return;
+      }
+      this.replayStep.set(next);
+      this.scrollToReplayFrame(inModal, frames[next]);
+    }, delayMs);
+  }
+
+  private clearReplayTimer(): void {
+    if (this.replayTimer !== null) {
+      clearInterval(this.replayTimer);
+      this.replayTimer = null;
+    }
+  }
+
+  private scrollToReplayFrame(inModal: boolean, frame: ReplayFrame): void {
+    const viewport = this.findViewport(inModal);
+    if (!viewport) return;
+    let targetX = this.stageCenterX();
+    if (frame.kind === 'RULE') {
+      targetX = this.ruleCenterX(frame.index);
+    } else if (frame.kind === 'FINAL_RULE') {
+      targetX = this.finalRuleCenterX(frame.index);
+    } else if (frame.kind === 'DECISION' && this.winningFruitIndex() >= 0) {
+      targetX = this.fruitCenterX(this.winningFruitIndex());
+    }
+    const desiredLeft = Math.max(0, targetX * this.zoom() - viewport.clientWidth / 2);
+    viewport.scrollTo({ left: desiredLeft, behavior: 'smooth' });
+  }
+
+  // --- Data Projections ---
 
   allRules(): DisplayRuleNode[] {
     if (this.result && this.result.ruleTraces.length > 0) {
-      return this.result.ruleTraces.map((trace) => ({
-        id: trace.ruleId,
-        name: trace.ruleName,
-        priority: trace.priority,
-        mode: trace.mode,
-        matched: trace.matched,
-        skipped: trace.skipped,
-        shadow: trace.matched && trace.mode === 'SHADOW',
-        summary: this.summarizeTrace(trace),
-        latencyLabel: this.formatLatency(trace.durationMicros),
-        statusLabel: this.traceStatusLabel(trace),
-        trace,
-      }));
+      return this.result.ruleTraces.map((trace) => {
+        const def = this.revision?.rules.find((r) => r.id === trace.ruleId) ?? null;
+        return {
+          id: trace.ruleId,
+          name: trace.ruleName,
+          priority: trace.priority,
+          mode: trace.mode,
+          matched: trace.matched,
+          skipped: trace.skipped,
+          shadow: trace.matched && trace.mode === 'SHADOW',
+          summary: this.summarizeTrace(trace),
+          latencyLabel: this.formatLatency(trace.durationMicros),
+          statusLabel: this.traceStatusLabel(trace),
+          trace,
+          definition: def,
+        };
+      });
     }
     if (this.revision && this.revision.rules.length > 0) {
       return [...this.revision.rules]
@@ -996,8 +1442,9 @@ export class LivingDecisionTreeComponent implements AfterViewInit, OnChanges {
             shadow: false,
             summary: `${rule.decision ?? 'SCORE'} (${score > 0 ? '+' : ''}${score})`,
             latencyLabel: 'aguardando',
-            statusLabel: rule.mode === 'SHADOW' ? 'SHADOW' : '—',
+            statusLabel: rule.mode === 'SHADOW' ? 'SHADOW' : rule.mode === 'DISABLED' ? 'OFF' : '—',
             trace: null,
+            definition: rule,
           };
         });
     }
@@ -1015,12 +1462,54 @@ export class LivingDecisionTreeComponent implements AfterViewInit, OnChanges {
     return all;
   }
 
+  displayedFinalRules(): DisplayRuleNode[] {
+    if (this.result && this.result.finalRuleTraces && this.result.finalRuleTraces.length > 0) {
+      return this.result.finalRuleTraces.map((trace) => ({
+        id: trace.ruleId,
+        name: trace.ruleName,
+        priority: trace.priority,
+        mode: trace.mode,
+        matched: trace.matched,
+        skipped: trace.skipped,
+        shadow: false,
+        summary: this.summarizeTrace(trace),
+        latencyLabel: this.formatLatency(trace.durationMicros),
+        statusLabel: this.traceStatusLabel(trace),
+        trace,
+        definition: null,
+      }));
+    }
+    if (this.revision && this.revision.finalRules && this.revision.finalRules.length > 0) {
+      return [...this.revision.finalRules]
+        .sort((a, b) => b.priority - a.priority)
+        .map((fr) => ({
+          id: fr.id,
+          name: fr.name,
+          priority: fr.priority,
+          mode: fr.enabled ? 'ACTIVE' : 'DISABLED',
+          matched: false,
+          skipped: !fr.enabled,
+          shadow: false,
+          summary: `→ ${fr.decision ?? 'OVERRIDE'}`,
+          latencyLabel: 'aguardando',
+          statusLabel: fr.enabled ? '—' : 'OFF',
+          trace: null,
+          definition: null,
+        }));
+    }
+    return [];
+  }
+
   totalRuleCount(): number {
     return this.allRules().length;
   }
 
   matchedRuleCount(): number {
     return this.allRules().filter((r) => r.matched).length;
+  }
+
+  matchedFinalRuleIndex(): number {
+    return this.displayedFinalRules().findIndex((fr) => fr.matched);
   }
 
   hasProfilingLevel(): boolean {
@@ -1030,9 +1519,16 @@ export class LivingDecisionTreeComponent implements AfterViewInit, OnChanges {
     );
   }
 
-  // Exact shared pixel math so SVG Bezier curves align center-to-center with HTML cards
+  // --- Shared Pixel-Perfect SVG Geometry ---
+
   rulesRowWidth(): number {
     const count = this.displayedRules().length;
+    if (count === 0) return 0;
+    return count * LivingDecisionTreeComponent.RULE_WIDTH + (count - 1) * LivingDecisionTreeComponent.RULE_GAP;
+  }
+
+  finalRulesRowWidth(): number {
+    const count = this.displayedFinalRules().length;
     if (count === 0) return 0;
     return count * LivingDecisionTreeComponent.RULE_WIDTH + (count - 1) * LivingDecisionTreeComponent.RULE_GAP;
   }
@@ -1044,7 +1540,12 @@ export class LivingDecisionTreeComponent implements AfterViewInit, OnChanges {
   }
 
   stageWidth(): number {
-    return Math.max(LivingDecisionTreeComponent.MIN_STAGE_WIDTH, this.rulesRowWidth(), this.fruitsRowWidth());
+    return Math.max(
+      LivingDecisionTreeComponent.MIN_STAGE_WIDTH,
+      this.rulesRowWidth(),
+      this.finalRulesRowWidth(),
+      this.fruitsRowWidth()
+    );
   }
 
   stageCenterX(): number {
@@ -1053,6 +1554,15 @@ export class LivingDecisionTreeComponent implements AfterViewInit, OnChanges {
 
   ruleCenterX(index: number): number {
     const leftOffset = (this.stageWidth() - this.rulesRowWidth()) / 2;
+    return (
+      leftOffset +
+      index * (LivingDecisionTreeComponent.RULE_WIDTH + LivingDecisionTreeComponent.RULE_GAP) +
+      LivingDecisionTreeComponent.RULE_WIDTH / 2
+    );
+  }
+
+  finalRuleCenterX(index: number): number {
+    const leftOffset = (this.stageWidth() - this.finalRulesRowWidth()) / 2;
     return (
       leftOffset +
       index * (LivingDecisionTreeComponent.RULE_WIDTH + LivingDecisionTreeComponent.RULE_GAP) +
@@ -1075,6 +1585,24 @@ export class LivingDecisionTreeComponent implements AfterViewInit, OnChanges {
     return `M ${x1} 0 C ${x1} 28, ${x2} 22, ${x2} 56`;
   }
 
+  ruleToFinalRulePath(ruleIndex: number, finalRuleIndex: number): string {
+    const x1 = this.ruleCenterX(ruleIndex);
+    const x2 = this.finalRuleCenterX(finalRuleIndex);
+    return `M ${x1} 0 C ${x1} 28, ${x2} 22, ${x2} 56`;
+  }
+
+  centerToFinalRulePath(finalRuleIndex: number): string {
+    const x1 = this.stageCenterX();
+    const x2 = this.finalRuleCenterX(finalRuleIndex);
+    return `M ${x1} 0 C ${x1} 28, ${x2} 22, ${x2} 56`;
+  }
+
+  finalRuleToDecisionPath(finalRuleIndex: number, fruitIndex: number): string {
+    const x1 = this.finalRuleCenterX(finalRuleIndex);
+    const x2 = this.fruitCenterX(fruitIndex);
+    return `M ${x1} 0 C ${x1} 32, ${x2} 26, ${x2} 62`;
+  }
+
   ruleToDecisionPath(ruleIndex: number, fruitIndex: number): string {
     const x1 = this.ruleCenterX(ruleIndex);
     const x2 = this.fruitCenterX(fruitIndex);
@@ -1090,6 +1618,30 @@ export class LivingDecisionTreeComponent implements AfterViewInit, OnChanges {
   winningFruitIndex(): number {
     if (!this.result) return -1;
     return this.fruits().findIndex((f) => f.code === this.result?.decision);
+  }
+
+  activeFinalRuleTargetIndex(ruleIndex: number): number {
+    const matchedIdx = this.matchedFinalRuleIndex();
+    if (matchedIdx >= 0) return matchedIdx;
+    return this.fallbackFinalRuleIndex(ruleIndex);
+  }
+
+  fallbackFinalRuleIndex(ruleIndex: number): number {
+    const finalCount = this.displayedFinalRules().length;
+    const ruleCount = this.displayedRules().length;
+    if (finalCount <= 1) return 0;
+    if (ruleCount <= 1) return Math.floor(finalCount / 2);
+    const ratio = ruleIndex / (ruleCount - 1);
+    return Math.min(finalCount - 1, Math.round(ratio * (finalCount - 1)));
+  }
+
+  fallbackFruitFromFinalRule(finalRuleIndex: number): number {
+    const fruitCount = this.fruits().length;
+    const finalCount = this.displayedFinalRules().length;
+    if (fruitCount === 0) return 0;
+    if (finalCount <= 1) return Math.floor(fruitCount / 2);
+    const ratio = finalRuleIndex / (finalCount - 1);
+    return Math.min(fruitCount - 1, Math.round(ratio * (fruitCount - 1)));
   }
 
   fallbackFruitIndex(ruleIndex: number): number {
@@ -1203,5 +1755,23 @@ export class LivingDecisionTreeComponent implements AfterViewInit, OnChanges {
       return `${(micros / 1000).toFixed(2)} ms`;
     }
     return `${micros} µs`;
+  }
+
+  private findViewport(inModal: boolean): HTMLElement | null {
+    const selector = inModal ? '.flow-viewport-modal' : '.tree-shell .flow-viewport';
+    return document.querySelector<HTMLElement>(selector);
+  }
+
+  private scheduleCenterViewport(inModal: boolean): void {
+    setTimeout(() => {
+      const viewport = this.findViewport(inModal);
+      if (!viewport) return;
+      const rules = this.displayedRules();
+      const firstMatchedIdx = rules.findIndex((r) => r.matched);
+      const targetCenter =
+        firstMatchedIdx >= 0 ? this.ruleCenterX(firstMatchedIdx) : this.stageCenterX();
+      const desiredLeft = Math.max(0, targetCenter * this.zoom() - viewport.clientWidth / 2);
+      viewport.scrollTo({ left: desiredLeft, behavior: 'smooth' });
+    }, 30);
   }
 }

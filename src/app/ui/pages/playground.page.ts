@@ -1,4 +1,4 @@
-import { Component, computed, effect, inject, signal } from '@angular/core';
+import { Component, OnDestroy, computed, effect, inject, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, RouterLink } from '@angular/router';
@@ -9,6 +9,7 @@ import { PlaygroundFacade } from '../../application/playground.facade';
 import { MetadataFacade } from '../../application/metadata.facade';
 import { OnboardingFacade } from '../../application/onboarding.facade';
 import { DecisionApiRepository } from '../../infrastructure/decision-api.repository';
+import { ModelRevisionApiRepository } from '../../infrastructure/model-revision-api.repository';
 import { EvaluationResult } from '../../domain/evaluation.models';
 import {
   FRAUD_SUITE_INLINE_MODEL,
@@ -18,6 +19,7 @@ import {
 import { ModelRevision, RuleDefinition } from '../../domain/revision.models';
 import { BpmnExecutionFlowComponent } from '../components/bpmn-execution-flow.component';
 import { LivingDecisionTreeComponent } from '../components/living-decision-tree.component';
+import { RuleQuickEditEvent } from '../components/rule-node-inspector-drawer.component';
 import { ConditionTraceTreeComponent } from '../components/condition-trace-tree.component';
 import { InfoTipComponent } from '../components/info-tip.component';
 import { TranslatePipe } from '../components/translate.pipe';
@@ -102,41 +104,140 @@ const FALLBACK_OPERATORS = [
           }
         </div>
 
-        <!-- 3-Way Mode Segmented Switcher -->
-        <div class="mode-switcher" role="tablist" aria-label="Modo do simulador">
+        <!-- 3-Way Mode Segmented Switcher & Ergonomic Toggles -->
+        <div class="row" style="gap: 8px; flex-wrap: wrap;">
           <button
             type="button"
-            class="mode-btn"
-            [class.mode-btn-active]="mode() === 'INLINE'"
-            (click)="setMode('INLINE')"
+            class="ergo-pill"
+            [class.ergo-pill-active]="autoSimulate()"
+            (click)="toggleAutoSimulate()"
+            title="Re-simula automaticamente após 450ms ao editar o JSON ou regras (desabilitado no modo Live com gravação)"
           >
-            <span class="material-symbols-outlined" style="font-size: 15px;">code</span>
-            Regra + JSON (Sandbox)
+            <span class="material-symbols-outlined" style="font-size: 15px;">autorenew</span>
+            <span>Auto-Simular: {{ autoSimulate() ? 'ON' : 'OFF' }}</span>
           </button>
+
           <button
             type="button"
-            class="mode-btn"
-            [class.mode-btn-active]="mode() === 'PLAYGROUND'"
-            (click)="setMode('PLAYGROUND')"
+            class="ergo-pill"
+            [class.ergo-pill-active]="sidebarCollapsed()"
+            (click)="sidebarCollapsed.set(!sidebarCollapsed())"
+            title="Expandir a árvore em 100% da largura ocultando o painel JSON lateral"
           >
-            <span class="material-symbols-outlined" style="font-size: 15px;">science</span>
-            Revisão Salva
+            <span class="material-symbols-outlined" style="font-size: 15px;">
+              {{ sidebarCollapsed() ? 'right_panel_open' : 'right_panel_close' }}
+            </span>
+            <span>{{ sidebarCollapsed() ? 'Mostrar Painel JSON' : 'Focar Árvore' }}</span>
           </button>
-          <button
-            type="button"
-            class="mode-btn"
-            [class.mode-btn-active]="mode() === 'LIVE'"
-            (click)="setMode('LIVE')"
-          >
-            <span class="material-symbols-outlined" style="font-size: 15px;">bolt</span>
-            Live Champion
-          </button>
+
+          <div class="mode-switcher" role="tablist" aria-label="Modo do simulador">
+            <button
+              type="button"
+              class="mode-btn"
+              [class.mode-btn-active]="mode() === 'INLINE'"
+              (click)="setMode('INLINE')"
+            >
+              <span class="material-symbols-outlined" style="font-size: 15px;">code</span>
+              Regra + JSON (Sandbox)
+            </button>
+            <button
+              type="button"
+              class="mode-btn"
+              [class.mode-btn-active]="mode() === 'PLAYGROUND'"
+              (click)="setMode('PLAYGROUND')"
+            >
+              <span class="material-symbols-outlined" style="font-size: 15px;">science</span>
+              Revisão Salva
+            </button>
+            <button
+              type="button"
+              class="mode-btn"
+              [class.mode-btn-active]="mode() === 'LIVE'"
+              (click)="setMode('LIVE')"
+            >
+              <span class="material-symbols-outlined" style="font-size: 15px;">bolt</span>
+              Live Champion
+            </button>
+          </div>
         </div>
       </div>
     </div>
 
+    <!-- Feedback Toast (Saved Challenger / Cloned Champion) -->
+    @if (feedbackMessage(); as fb) {
+      <div class="feedback-strip" style="margin-bottom: 14px;">
+        <div class="row" style="gap: 8px;">
+          <span class="material-symbols-outlined" style="font-size: 18px;">check_circle</span>
+          <span>{{ fb }}</span>
+        </div>
+        <button type="button" class="btn btn-xs" (click)="feedbackMessage.set(null)">Fechar</button>
+      </div>
+    }
+
+    <!-- What-If Before -> After Diff Banner -->
+    @if (whatIfDraftRevision(); as draftRev) {
+      <div class="whatif-diff-banner" style="margin-bottom: 14px;">
+        <div class="row" style="gap: 10px; flex-wrap: wrap;">
+          <span class="badge badge-challenger mono">WHAT-IF ATIVO · {{ whatIfEditedRuleId() }}</span>
+          @if (whatIfBaselineResult(); as base) {
+            @if (playgroundFacade.result(); as cur) {
+              <div class="whatif-compare mono">
+                <span class="whatif-before">
+                  Antes: {{ base.decision ?? '—' }} ({{ base.score | number:'1.0-2' }})
+                </span>
+                <span class="material-symbols-outlined" style="font-size: 16px;">arrow_forward</span>
+                <span
+                  class="whatif-after"
+                  [class.whatif-changed]="base.decision !== cur.decision || base.score !== cur.score"
+                >
+                  Depois: {{ cur.decision ?? '—' }} ({{ cur.score | number:'1.0-2' }})
+                </span>
+                @if (base.decision !== cur.decision) {
+                  <span class="badge badge-danger">VEREDITO MUDOU</span>
+                } @else if (base.score !== cur.score) {
+                  <span class="badge badge-challenger">SCORE MUDOU</span>
+                } @else {
+                  <span class="badge badge-archived">MESMO RESULTADO</span>
+                }
+              </div>
+            }
+          }
+        </div>
+
+        <div class="row" style="gap: 6px; flex-wrap: wrap;">
+          @if (activeRevision()?.status === 'CHALLENGER') {
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              [disabled]="savingRuleEdit()"
+              (click)="persistActiveWhatIfToChallenger()"
+            >
+              <span class="material-symbols-outlined" style="font-size: 15px;">save</span>
+              Salvar no Challenger
+            </button>
+          } @else if (activeRevision()?.status === 'CHAMPION') {
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              [disabled]="savingRuleEdit()"
+              (click)="cloneActiveWhatIfAsChallenger()"
+            >
+              <span class="material-symbols-outlined" style="font-size: 15px;">content_copy</span>
+              Clonar Champion como Challenger
+            </button>
+          }
+          <button type="button" class="btn btn-xs" (click)="discardWhatIf()">Descartar What-If</button>
+        </div>
+      </div>
+    }
+
     <!-- Split Workbench: Left (Rule / Tree / BPMN) | Right (Event JSON + Outcome + Trace) -->
-    <div class="workbench-grid" (keydown.control.enter)="run()" (keydown.meta.enter)="run()">
+    <div
+      class="workbench-grid"
+      [class.workbench-grid-expanded]="sidebarCollapsed()"
+      (keydown.control.enter)="run()"
+      (keydown.meta.enter)="run()"
+    >
       <!-- LEFT COLUMN -->
       <section class="workbench-canvas-col">
         <div class="row" style="justify-content: space-between; margin-bottom: 12px; flex-wrap: wrap; gap: 8px;">
@@ -350,9 +451,15 @@ const FALLBACK_OPERATORS = [
           </div>
         } @else if (viewMode() === 'TREE') {
           <ygg-living-decision-tree
-            [revision]="activeRevision()"
+            [revision]="effectiveTreeRevision()"
             [result]="playgroundFacade.result()"
             [inputFacts]="parsedFactsPreview()"
+            [simulatorMode]="mode()"
+            [operators]="availableOperators()"
+            [busy]="savingRuleEdit()"
+            (ruleTestWhatIf)="onTreeRuleTestWhatIf($event)"
+            (ruleSaveToChallenger)="onTreeRuleSaveToChallenger($event)"
+            (ruleCloneAsChallenger)="onTreeRuleCloneAsChallenger($event)"
           />
         } @else {
           @if (playgroundFacade.result(); as bpmnResult) {
@@ -429,7 +536,8 @@ const FALLBACK_OPERATORS = [
       </section>
 
       <!-- RIGHT COLUMN: Outcome Banner, Event JSON Simulator & Trace Timeline -->
-      <aside class="card workbench-sidebar">
+      @if (!sidebarCollapsed()) {
+        <aside class="card workbench-sidebar">
         <!-- Outcome Banner -->
         <div>
           <div class="row" style="justify-content: space-between; margin-bottom: 8px;">
@@ -582,7 +690,7 @@ const FALLBACK_OPERATORS = [
               class="textarea code-editor"
               rows="11"
               [(ngModel)]="factsJson"
-              (ngModelChange)="clearAllErrors()"
+              (ngModelChange)="onFactsJsonChanged()"
               spellcheck="false"
             ></textarea>
           </div>
@@ -677,7 +785,8 @@ const FALLBACK_OPERATORS = [
             </ol>
           </div>
         }
-      </aside>
+        </aside>
+      }
     </div>
   `,
   styles: [`
@@ -715,11 +824,79 @@ const FALLBACK_OPERATORS = [
     .mode-btn-active:hover {
       color: var(--on-accent);
     }
+    .ergo-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 6px 11px;
+      border-radius: 9999px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface-low);
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    .ergo-pill:hover {
+      border-color: var(--accent);
+      color: var(--text-primary);
+    }
+    .ergo-pill-active {
+      border-color: var(--success);
+      color: var(--success);
+      background: var(--success-bg);
+    }
+    .feedback-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      border-radius: var(--radius);
+      background: var(--success-bg);
+      color: var(--on-success-bg);
+      border: 1px solid var(--success);
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .whatif-diff-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      border-radius: var(--radius);
+      background: var(--bg-surface);
+      border: 1.5px solid var(--warning);
+      box-shadow: var(--shadow-sm);
+    }
+    .whatif-compare {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 12px;
+    }
+    .whatif-before {
+      color: var(--text-secondary);
+    }
+    .whatif-after {
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+    .whatif-changed {
+      color: var(--warning);
+    }
     .workbench-grid {
       display: grid;
-      grid-template-columns: minmax(0, 7fr) minmax(340px, 5fr);
+      grid-template-columns: minmax(0, 8fr) minmax(320px, 4fr);
       gap: 18px;
       align-items: start;
+    }
+    .workbench-grid-expanded {
+      grid-template-columns: 1fr;
     }
     .workbench-sidebar {
       display: flex;
@@ -842,9 +1019,10 @@ const FALLBACK_OPERATORS = [
     }
   `],
 })
-export class PlaygroundPage {
+export class PlaygroundPage implements OnDestroy {
   private readonly route = inject(ActivatedRoute);
   private readonly decisionRepo = inject(DecisionApiRepository);
+  private readonly revisionRepo = inject(ModelRevisionApiRepository);
   readonly mandatorFacade = inject(MandatorFacade);
   readonly authoringFacade = inject(AuthoringFacade);
   readonly playgroundFacade = inject(PlaygroundFacade);
@@ -856,10 +1034,20 @@ export class PlaygroundPage {
   readonly viewMode = signal<CanvasTab>('RULE_EDITOR');
   readonly selectedRevisionId = signal<string>('');
   readonly localError = signal<string | null>(null);
+  readonly feedbackMessage = signal<string | null>(null);
   readonly ruleJsonStatus = signal<'VALID' | 'INVALID'>('VALID');
   readonly runningSuite = signal(false);
   readonly suiteResults = signal<{ testCase: FraudTestCase; result: EvaluationResult; passed: boolean }[]>([]);
   readonly suitePassedCount = computed(() => this.suiteResults().filter((r) => r.passed).length);
+
+  // Workbench Ergonomics & What-If State
+  readonly sidebarCollapsed = signal(false);
+  readonly autoSimulate = signal(true);
+  readonly savingRuleEdit = signal(false);
+  readonly whatIfDraftRevision = signal<ModelRevision | null>(null);
+  readonly whatIfBaselineResult = signal<EvaluationResult | null>(null);
+  readonly whatIfEditedRuleId = signal<string | null>(null);
+  private autoSimTimer: ReturnType<typeof setTimeout> | null = null;
 
   liveModelKey = 'pix.fraud';
   eventId = '';
@@ -907,6 +1095,10 @@ export class PlaygroundPage {
     return revs.find((r) => r.id === this.selectedRevisionId()) ?? revs[0] ?? null;
   });
 
+  readonly effectiveTreeRevision = computed<ModelRevision | null>(() => {
+    return this.whatIfDraftRevision() ?? this.activeRevision();
+  });
+
   constructor() {
     this.applyRuleTemplate('FRAUD_SUITE');
 
@@ -945,8 +1137,25 @@ export class PlaygroundPage {
     });
   }
 
+  ngOnDestroy(): void {
+    this.clearAutoSimTimer();
+  }
+
+  toggleAutoSimulate(): void {
+    this.autoSimulate.update((v) => !v);
+    if (!this.autoSimulate()) {
+      this.clearAutoSimTimer();
+    }
+  }
+
+  onFactsJsonChanged(): void {
+    this.clearAllErrors();
+    this.scheduleAutoSimulate();
+  }
+
   setMode(next: SimulatorMode): void {
     this.mode.set(next);
+    this.clearWhatIfState();
     this.clearAllErrors();
     if (next === 'INLINE') {
       this.viewMode.set('RULE_EDITOR');
@@ -957,11 +1166,13 @@ export class PlaygroundPage {
 
   onRevisionChange(revisionId: string): void {
     this.selectedRevisionId.set(revisionId);
+    this.clearWhatIfState();
     const rev = this.authoringFacade.revisions().find((r) => r.id === revisionId);
     if (rev) {
       this.liveModelKey = rev.key;
     }
     this.clearAllErrors();
+    this.scheduleAutoSimulate();
   }
 
   clearAllErrors(): void {
@@ -1092,6 +1303,7 @@ export class PlaygroundPage {
         );
       }
       this.ruleJsonStatus.set('VALID');
+      this.scheduleAutoSimulate();
     } catch {
       this.inlineRuleJson = JSON.stringify(
         { defaultDecision: 'APPROVE', rules: [this.buildQuickRuleObject()] },
@@ -1099,6 +1311,7 @@ export class PlaygroundPage {
         2
       );
       this.ruleJsonStatus.set('VALID');
+      this.scheduleAutoSimulate();
     }
   }
 
@@ -1108,6 +1321,7 @@ export class PlaygroundPage {
       JSON.parse(this.inlineRuleJson);
       this.ruleJsonStatus.set('VALID');
       this.syncJsonToQuickRule();
+      this.scheduleAutoSimulate();
     } catch {
       this.ruleJsonStatus.set('INVALID');
     }
@@ -1279,6 +1493,12 @@ export class PlaygroundPage {
       actualLabel: this.actualLabel.trim() || null,
     };
 
+    const whatIfRev = this.whatIfDraftRevision();
+    if (whatIfRev) {
+      await this.playgroundFacade.evaluateInlineSandbox(whatIfRev, request);
+      return;
+    }
+
     if (this.mode() === 'INLINE') {
       const revision = this.parseInlineRevisionSafely();
       if (!revision) {
@@ -1314,6 +1534,189 @@ export class PlaygroundPage {
         this.recordEvent,
         'FULL'
       );
+    }
+  }
+
+  async onTreeRuleTestWhatIf(event: RuleQuickEditEvent): Promise<void> {
+    this.clearAllErrors();
+    this.feedbackMessage.set(null);
+
+    if (this.mode() === 'INLINE') {
+      const baseRev = this.parseInlineRevisionSafely();
+      if (!baseRev) {
+        this.localError.set('JSON da regra inválido no Sandbox.');
+        return;
+      }
+      const nextRules = baseRev.rules.map((r) =>
+        r.id === event.originalRuleId ? event.updatedRule : r
+      );
+      try {
+        const raw = JSON.parse(this.inlineRuleJson) as Record<string, unknown>;
+        if (Array.isArray(raw['rules'])) {
+          raw['rules'] = nextRules;
+          this.inlineRuleJson = JSON.stringify(raw, null, 2);
+        } else {
+          this.inlineRuleJson = JSON.stringify({ ...baseRev, rules: nextRules }, null, 2);
+        }
+        this.ruleJsonStatus.set('VALID');
+        this.syncJsonToQuickRule();
+        this.feedbackMessage.set(`Regra ${event.originalRuleId} atualizada no Sandbox e re-simulada.`);
+        await this.run();
+      } catch {
+        this.localError.set('Não foi possível atualizar o JSON da regra.');
+      }
+      return;
+    }
+
+    const baseRev = this.effectiveTreeRevision();
+    if (!baseRev) {
+      this.localError.set('Nenhuma revisão ativa para simular What-If.');
+      return;
+    }
+
+    if (!this.whatIfBaselineResult() && this.playgroundFacade.result()) {
+      this.whatIfBaselineResult.set(structuredClone(this.playgroundFacade.result()!));
+    }
+
+    const updatedRev = this.replaceRuleInRevision(baseRev, event.originalRuleId, event.updatedRule);
+    this.whatIfDraftRevision.set(updatedRev);
+    this.whatIfEditedRuleId.set(event.originalRuleId);
+    await this.run();
+  }
+
+  async onTreeRuleSaveToChallenger(event: RuleQuickEditEvent): Promise<void> {
+    const baseRev = this.activeRevision();
+    if (!baseRev || baseRev.status !== 'CHALLENGER') {
+      this.localError.set('Apenas revisões em status CHALLENGER podem ser editadas diretamente.');
+      return;
+    }
+    const updatedRev = this.replaceRuleInRevision(baseRev, event.originalRuleId, event.updatedRule);
+    await this.saveDraftToChallenger(updatedRev, event.originalRuleId);
+  }
+
+  async onTreeRuleCloneAsChallenger(event: RuleQuickEditEvent): Promise<void> {
+    const baseRev = this.activeRevision();
+    if (!baseRev) {
+      this.localError.set('Nenhuma revisão selecionada para clonar.');
+      return;
+    }
+    const updatedRev = this.replaceRuleInRevision(baseRev, event.originalRuleId, event.updatedRule);
+    await this.cloneRevisionWithDraft(baseRev, updatedRev, event.originalRuleId);
+  }
+
+  async persistActiveWhatIfToChallenger(): Promise<void> {
+    const draft = this.whatIfDraftRevision();
+    if (!draft) return;
+    await this.saveDraftToChallenger(draft, this.whatIfEditedRuleId() ?? 'regra');
+  }
+
+  async cloneActiveWhatIfAsChallenger(): Promise<void> {
+    const baseRev = this.activeRevision();
+    const draft = this.whatIfDraftRevision();
+    if (!baseRev || !draft) return;
+    await this.cloneRevisionWithDraft(baseRev, draft, this.whatIfEditedRuleId() ?? 'regra');
+  }
+
+  discardWhatIf(): void {
+    const baseline = this.whatIfBaselineResult();
+    this.clearWhatIfState();
+    if (baseline) {
+      this.playgroundFacade.result.set(baseline);
+    } else {
+      void this.run();
+    }
+  }
+
+  private async saveDraftToChallenger(updatedRev: ModelRevision, ruleId: string): Promise<void> {
+    this.savingRuleEdit.set(true);
+    this.clearAllErrors();
+    try {
+      const saved = await firstValueFrom(
+        this.revisionRepo.updateChallenger(updatedRev.mandatorId, updatedRev.id, updatedRev)
+      );
+      await this.authoringFacade.loadRevisions(updatedRev.mandatorId);
+      this.selectedRevisionId.set(saved.id);
+      this.clearWhatIfState();
+      this.feedbackMessage.set(`Regra ${ruleId} salva no Challenger ${saved.key} v${saved.version}.`);
+      await this.run();
+    } catch (err: any) {
+      this.localError.set(err?.error?.detail ?? 'Erro ao salvar alteração no Challenger.');
+    } finally {
+      this.savingRuleEdit.set(false);
+    }
+  }
+
+  private async cloneRevisionWithDraft(
+    sourceRev: ModelRevision,
+    modifiedDraft: ModelRevision,
+    ruleId: string
+  ): Promise<void> {
+    this.savingRuleEdit.set(true);
+    this.clearAllErrors();
+    try {
+      const cloned = await firstValueFrom(this.revisionRepo.clone(sourceRev.mandatorId, sourceRev.id));
+      const merged: ModelRevision = {
+        ...cloned,
+        rules: modifiedDraft.rules,
+      };
+      const saved = await firstValueFrom(
+        this.revisionRepo.updateChallenger(cloned.mandatorId, cloned.id, merged)
+      );
+      await this.authoringFacade.loadRevisions(cloned.mandatorId);
+      this.mode.set('PLAYGROUND');
+      this.selectedRevisionId.set(saved.id);
+      this.viewMode.set('TREE');
+      this.clearWhatIfState();
+      this.feedbackMessage.set(
+        `Champion clonado para novo Challenger ${saved.key} v${saved.version} com a alteração na regra ${ruleId}.`
+      );
+      await this.run();
+    } catch (err: any) {
+      this.localError.set(err?.error?.detail ?? 'Erro ao clonar Champion como Challenger.');
+    } finally {
+      this.savingRuleEdit.set(false);
+    }
+  }
+
+  private replaceRuleInRevision(
+    source: ModelRevision,
+    originalRuleId: string,
+    updatedRule: RuleDefinition
+  ): ModelRevision {
+    const cloned = structuredClone(source);
+    cloned.rules = cloned.rules.map((r) => (r.id === originalRuleId ? updatedRule : r));
+    return cloned;
+  }
+
+  private clearWhatIfState(): void {
+    this.whatIfDraftRevision.set(null);
+    this.whatIfBaselineResult.set(null);
+    this.whatIfEditedRuleId.set(null);
+  }
+
+  private scheduleAutoSimulate(): void {
+    if (!this.autoSimulate()) return;
+    // Safety guard: never auto-trigger Live mode when persisting events/counters while typing
+    if (this.mode() === 'LIVE' && this.recordEvent) return;
+    this.clearAutoSimTimer();
+    this.autoSimTimer = setTimeout(() => {
+      this.autoSimTimer = null;
+      try {
+        JSON.parse(this.factsJson);
+      } catch {
+        return;
+      }
+      if (this.mode() === 'INLINE' && this.ruleJsonStatus() === 'INVALID') {
+        return;
+      }
+      void this.run();
+    }, 450);
+  }
+
+  private clearAutoSimTimer(): void {
+    if (this.autoSimTimer !== null) {
+      clearTimeout(this.autoSimTimer);
+      this.autoSimTimer = null;
     }
   }
 
