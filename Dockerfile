@@ -9,7 +9,11 @@ COPY . .
 RUN npm run build
 
 # Stage 2: Hardened non-root Nginx serving SPA + reverse-proxying /api/ to backend
-FROM nginxinc/nginx-unprivileged:1.27-alpine
+FROM nginxinc/nginx-unprivileged:alpine
+
+USER root
+RUN apk upgrade --no-cache && rm -rf /var/cache/apk/*
+USER 101
 
 LABEL org.opencontainers.image.source="https://github.com/Yggdrasil-Java/yggdrasil-frontend"       org.opencontainers.image.title="Yggdrasil Studio Frontend"       org.opencontainers.image.description="Angular 19 visual rules engine studio with BPMN 2.0, Backtesting and APM"       org.opencontainers.image.licenses="MIT"
 
